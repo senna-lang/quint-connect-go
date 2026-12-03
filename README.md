@@ -119,6 +119,24 @@ Run them from `conformance/`, or run `conformance/generate.sh`. `#meta.timestamp
 | `broken-init` | Init stores 1 | first mismatch step 0 |
 | `broken-second-add` | the second Add adds `n+1` | first mismatch step 2 |
 
+## Real Go package: an LRU cache
+
+The [LRU example](example/lru_test.go) replays a [Quint model](example/testdata/lru.qnt) against [HashiCorp's `golang-lru` v2.0.7](https://github.com/hashicorp/golang-lru/tree/v2.0.7). The adapter observes the ordered keys from `Cache.Keys()` after each operation.
+
+The normal adapter passes. An adapter that accidentally calls `Peek` instead of `Get` returns the same cached item but does not promote it. Replay detects the wrong order at step 3, before the next insertion evicts the wrong key. Both caches finish with the same order (`[3, 1]`), so comparing only the final state would miss the bug.
+
+```sh
+(cd example && go test -run '^TestLRUReplay$' -count=1 -v .)
+```
+
+The test uses the committed trace; no Quint installation is needed to run it. To regenerate the trace with Quint 0.34.0:
+
+```sh
+cd example
+quint run testdata/lru.qnt --mbt --seed 1 --max-samples 1 --n-traces 1 \
+  --max-steps 5 --out-itf 'testdata/lru_{seq}.itf.json' --verbosity 0
+```
+
 ## Reference comparison
 
 `scripts/compare-reference` builds quint-connect at the pinned revision and calls `quint_connect::runner::run_test`. A `quint` shim on `PATH` copies the fixture into the runner's `--out-itf` directory. The official runner parses those bytes and compares state. This repository does not contain a second Rust state checker.
