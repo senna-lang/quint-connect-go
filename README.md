@@ -8,6 +8,44 @@ The Go 1.26 library uses only the standard library. Generate [ITF](https://apala
 
 Compatibility with [quint-connect](https://github.com/quint-co/quint-connect) v0.1.2 (`3101ef653fe2a844657aabfb91374f7950980c24`) means the same fixture bytes, the same observation, and an equivalent driver produce the same pass or the same first mismatching step. It does not mean the same Rust types or macros.
 
+## Quick start: from installation to a passing Go test
+
+**1. Install the driver.** In an existing Go 1.26+ module, run `go get github.com/senna-lang/quint-connect-go@v0.1.1`. To try it in a fresh module instead:
+
+```sh
+mkdir quint-counter-demo && cd quint-counter-demo
+go mod init example.com/quint-counter-demo
+go get github.com/senna-lang/quint-connect-go@v0.1.1
+```
+
+**2. Get the counter example.** The [Quint model](conformance/counter.qnt) starts at zero and adds a nondeterministically chosen `n`. The [Go test](example/counter_test.go) decodes that recorded `n`, applies it to a separate Go counter, and reports the counter's actual value. Download both files and a trace generated from the model:
+
+```sh
+base=https://raw.githubusercontent.com/senna-lang/quint-connect-go/v0.1.1
+mkdir -p example conformance/traces
+curl -fsSL "$base/example/counter_test.go" -o example/counter_test.go
+curl -fsSL "$base/conformance/counter.qnt" -o conformance/counter.qnt
+curl -fsSL "$base/conformance/traces/simulation_0.itf.json" -o conformance/traces/simulation_0.itf.json
+```
+
+**3. Run the test.** No Quint CLI or Rust toolchain is needed to replay the saved trace:
+
+```sh
+go test ./example -run '^TestSimulationTrace$' -count=1 -v
+```
+
+Expect `PASS`: the Go counter matches the model after init and both additions. To see what a failure looks like, change `c.n += n` to `c.n += n + 1` in `example/counter_test.go` and rerun. The first addition fails at step 1: the model expects `2`, but Go reports `3`. Undo the change before continuing.
+
+**4. Regenerate the trace when the model changes.** With Node.js and npm installed, run this from the demo module root, then rerun the Go test:
+
+```sh
+npx --yes --package=@informalsystems/quint@0.34.0 quint run conformance/counter.qnt \
+  --mbt --seed 1 --max-samples 1 --n-traces 1 --max-steps 2 \
+  --init init --step step --out-itf 'conformance/traces/simulation_{seq}.itf.json'
+```
+
+**Use your own implementation.** In the example's `Step`, replace the counter update with a call to your Go API using the recorded picks. In `Observe`, read the result from your implementation, not the expected value from the trace. Pass each trace file's bytes to `Replay`, supply a factory that creates a fresh driver per trace, and list the required model variables in `Config.Observe`. A `*MismatchError` gives the zero-based step of the first observed difference; a missing required value is a separate error.
+
 ## Replay latency
 
 **About 10 µs per three-step replay** in the [counter benchmark](conformance/replay_bench_test.go) on an Apple M2. Each run decodes the [900-byte ITF trace](conformance/traces/simulation_0.itf.json), initializes a fresh Go counter, applies two additions using the recorded inputs, and checks the observed count after each operation. No replay result is cached.
@@ -40,18 +78,6 @@ Out:
 - A finite-trace pass as proof of global equivalence.
 
 `quint test` does not emit `mbt::actionTaken` or `mbt::nondetPicks`. `quint run --mbt` does. A specification that must drive both records the action as a sum type; set `Config.ActionPath` to that variable. That is the same path quint-connect reads when `Driver::config` sets `nondet`. Leave `ActionPath` empty to read the MBT variables.
-
-## Use
-
-```go
-err := quintconnect.Replay(traces, func() quintconnect.Driver {
-    return &App{}
-}, quintconnect.Config{Observe: []string{"count"}})
-```
-
-`traces` is one ITF file per element, the bytes Quint wrote. `*MismatchError.Step` is the 0-based state index of the first difference, the same index quint-connect logs as `[Step N]`.
-
-`example/` is a consumer module. It replays the committed simulation trace through the MBT variables.
 
 ## Values
 
