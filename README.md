@@ -2,7 +2,7 @@
 
 Check whether your Go implementation behaves as its [Quint](https://github.com/quint-co/quint) specification predicts. Replay calls your Go code with the inputs recorded by Quint and compares the state or side effects you read from that code with the model’s expected values after each step, including initialization.
 
-On `main`, the [three-step counter benchmark](#replay-latency) takes about 10 µs including decoding, executing the Go code, and checking its state. This measurement is not for the `v0.1.1` release.
+The [three-step counter benchmark](#replay-latency) takes about 10 µs on an Apple M2, including decoding, executing the Go code, and checking its state.
 
 The Go 1.26 library uses only the standard library. Generate [ITF](https://apalache-mc.org/docs/adr/015adr-trace.html) traces with the Quint CLI; replay them with `go test`. Rust is not required.
 
@@ -47,7 +47,7 @@ Import `os`, `testing`, and `quintconnect "github.com/senna-lang/quint-connect-g
 To try the [counter model](conformance/counter.qnt) and [complete Go test](example/counter_test.go) without writing a driver or installing the Quint CLI, replay the included trace:
 
 ```sh
-git clone --branch v0.1.1 https://github.com/senna-lang/quint-connect-go.git
+git clone --branch v0.1.2 https://github.com/senna-lang/quint-connect-go.git
 cd quint-connect-go
 (cd example && go test -run '^TestSimulationTrace$' -count=1 -v)
 ```
