@@ -8,6 +8,16 @@ The Go 1.26 library uses only the standard library. Generate [ITF](https://apala
 
 Compatibility with [quint-connect](https://github.com/quint-co/quint-connect) v0.1.2 (`3101ef653fe2a844657aabfb91374f7950980c24`) means the same fixture bytes, the same observation, and an equivalent driver produce the same pass or the same first mismatching step. It does not mean the same Rust types or macros.
 
+## Replay latency
+
+**About 10 µs per three-step replay** in the [counter benchmark](conformance/replay_bench_test.go) on an Apple M2. Each run decodes the [900-byte ITF trace](conformance/traces/simulation_0.itf.json), initializes a fresh Go counter, applies two additions using the recorded inputs, and checks the observed count after each operation. No replay result is cached.
+
+The median was 9.90 µs across five benchmark runs with Go 1.26.0 (`darwin/arm64`, one logical CPU). This excludes file I/O and trace generation. Larger traces or more expensive Go operations have different costs. To measure your machine:
+
+```sh
+go test ./conformance -run='^$' -bench='^BenchmarkReplaySim$/^healthy$/^1$' -cpu=1 -benchtime=150ms -count=5 -benchmem
+```
+
 ## Scope
 
 In:
@@ -17,7 +27,10 @@ In:
 - Required observations after init and every later step. A missing observation on either side is a failure, not a pass.
 - Empty corpus, blank input, and a trace with no states are failures.
 - Unsupported values (`null`, non-integer JSON numbers, `#unserializable`, unknown `#` tags, and a map key bound to two values) are failures.
-- Integers stay exact. JSON numbers are not read as `float64`. Bool, string, list, tuple, set, map, and record are preserved and stay distinct. See Values.
+- Integers stay exact, including values that do not fit in `int64`. JSON numbers are not read as `float64`. Bool, string, list, tuple, set, map, and record are preserved and stay distinct. See Values.
+- Duplicate JSON object keys keep the last value, the same rule as `encoding/json`. A second top-level JSON value is rejected.
+- `#meta` is omitted. Its contents are not an ITF value and are not checked as one. A `#meta` key still counts when an object is classified as a tagged value.
+- Every other field of a state is validated, including fields that are not observed. A malformed later trace fails before any action. Within a step, the recorded action is applied before observations are read.
 
 Out:
 

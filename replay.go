@@ -114,9 +114,10 @@ func Replay(corpus [][]byte, newDriver func() Driver, cfg Config) error {
 		}
 	}
 
+	keep := retainNames(cfg)
 	traces := make([][]Value, len(corpus))
 	for i, raw := range corpus {
-		states, err := parseTrace(raw)
+		states, err := parseTraceKeep(raw, keep)
 		if err != nil {
 			return fmt.Errorf("trace %d: %w", i, err)
 		}
@@ -136,8 +137,7 @@ func Replay(corpus [][]byte, newDriver func() Driver, cfg Config) error {
 			if err := driver.Step(action, picks); err != nil {
 				return fmt.Errorf("trace %d step %d: %w", ti, si, err)
 			}
-			spec, err := observeSpec(state, cfg, ti, si)
-			if err != nil {
+			if err := specPresent(state, cfg, ti, si); err != nil {
 				return err
 			}
 			impl, err := driver.Observe()
@@ -149,8 +149,8 @@ func Replay(corpus [][]byte, newDriver func() Driver, cfg Config) error {
 				if !ok {
 					return &MissingObservationError{Side: "driver", Field: name, Step: si, Trace: ti}
 				}
-				want := spec[name]
-				if !want.Equal(got) {
+				want, ok := lookupSpec(state, cfg, name)
+				if !ok || !want.Equal(got) {
 					return &MismatchError{
 						Trace: ti,
 						Step:  si,
@@ -165,38 +165,66 @@ func Replay(corpus [][]byte, newDriver func() Driver, cfg Config) error {
 	return nil
 }
 
-func observeSpec(state Value, cfg Config, trace, step int) (map[string]Value, error) {
-	cur := dropMBT(state)
-	for _, seg := range cfg.StatePath {
-		next, ok := cur.Field(seg)
+func specPresent(state Value, cfg Config, trace, step int) error {
+	cur, err := specRoot(state, cfg, trace, step)
+	if err != nil {
+		return err
+	}
+	hide := len(cfg.StatePath) == 0
+	for _, name := range cfg.Observe {
+		if hide && reservedMBT(name) {
+			return &MissingObservationError{Side: "trace", Field: name, Step: step, Trace: trace}
+		}
+		if _, ok := cur.field(name); !ok {
+			return &MissingObservationError{Side: "trace", Field: name, Step: step, Trace: trace}
+		}
+	}
+	return nil
+}
+
+func lookupSpec(state Value, cfg Config, name string) (Value, bool) {
+	cur, err := specRoot(state, cfg, 0, 0)
+	if err != nil {
+		return Value{}, false
+	}
+	if len(cfg.StatePath) == 0 && reservedMBT(name) {
+		return Value{}, false
+	}
+	return cur.field(name)
+}
+
+func specRoot(state Value, cfg Config, trace, step int) (Value, error) {
+	cur := state
+	for i, seg := range cfg.StatePath {
+		if i == 0 && reservedMBT(seg) {
+			return Value{}, &MissingObservationError{Side: "trace", Field: seg, Step: step, Trace: trace}
+		}
+		next, ok := cur.field(seg)
 		if !ok || next.kind != kindRecord {
-			return nil, &MissingObservationError{Side: "trace", Field: seg, Step: step, Trace: trace}
+			return Value{}, &MissingObservationError{Side: "trace", Field: seg, Step: step, Trace: trace}
 		}
 		cur = next
 	}
-	out := make(map[string]Value, len(cfg.Observe))
-	for _, name := range cfg.Observe {
-		v, ok := cur.Field(name)
-		if !ok {
-			return nil, &MissingObservationError{Side: "trace", Field: name, Step: step, Trace: trace}
-		}
-		out[name] = v
-	}
-	return out, nil
+	return cur, nil
 }
 
-func dropMBT(v Value) Value {
-	if v.kind != kindRecord {
-		return v
+func reservedMBT(name string) bool {
+	return name == "mbt::actionTaken" || name == "mbt::nondetPicks"
+}
+
+func retainNames(cfg Config) []string {
+	names := make([]string, 0, 2+len(cfg.ActionPath)+len(cfg.StatePath)+len(cfg.Observe))
+	if len(cfg.ActionPath) == 0 {
+		names = append(names, "mbt::actionTaken", "mbt::nondetPicks")
+	} else {
+		names = append(names, cfg.ActionPath[0])
 	}
-	rec := make(map[string]Value, len(v.rec))
-	for k, fv := range v.rec {
-		if k == "mbt::actionTaken" || k == "mbt::nondetPicks" {
-			continue
-		}
-		rec[k] = fv
+	if len(cfg.StatePath) == 0 {
+		names = append(names, cfg.Observe...)
+	} else {
+		names = append(names, cfg.StatePath[0])
 	}
-	return Value{kind: kindRecord, rec: rec}
+	return names
 }
 
 func extractStep(state Value, cfg Config) (string, map[string]Value, error) {
@@ -205,7 +233,7 @@ func extractStep(state Value, cfg Config) (string, map[string]Value, error) {
 	}
 	cur := state
 	for _, seg := range cfg.ActionPath {
-		next, ok := cur.Field(seg)
+		next, ok := cur.field(seg)
 		if !ok {
 			return "", nil, fmt.Errorf("%w: %s", ErrMissingField, seg)
 		}
@@ -214,14 +242,14 @@ func extractStep(state Value, cfg Config) (string, map[string]Value, error) {
 	if cur.kind != kindRecord {
 		return "", nil, fmt.Errorf("%w: action path", ErrMissingField)
 	}
-	tag, ok := cur.Field("tag")
+	tag, ok := cur.field("tag")
 	if !ok || tag.kind != kindString {
 		return "", nil, fmt.Errorf("%w: action tag", ErrMissingField)
 	}
 	if tag.s == "" {
 		return "", nil, ErrAnonymousAction
 	}
-	val, ok := cur.Field("value")
+	val, ok := cur.field("value")
 	if !ok {
 		return "", nil, fmt.Errorf("%w: action value", ErrMissingField)
 	}
@@ -243,14 +271,14 @@ func picksFromVariant(val Value) (map[string]Value, error) {
 }
 
 func extractMBT(state Value) (string, map[string]Value, error) {
-	action, ok := state.Field("mbt::actionTaken")
+	action, ok := state.field("mbt::actionTaken")
 	if !ok || action.kind != kindString {
 		return "", nil, fmt.Errorf("%w: mbt::actionTaken", ErrMissingField)
 	}
 	if action.s == "" {
 		return "", nil, ErrAnonymousAction
 	}
-	picks, ok := state.Field("mbt::nondetPicks")
+	picks, ok := state.field("mbt::nondetPicks")
 	if !ok || picks.kind != kindRecord {
 		return "", nil, fmt.Errorf("%w: mbt::nondetPicks", ErrMissingField)
 	}
@@ -258,13 +286,13 @@ func extractMBT(state Value) (string, map[string]Value, error) {
 }
 
 func unwrapPicks(rec Value) map[string]Value {
-	out := make(map[string]Value, len(rec.rec))
-	for name, v := range rec.rec {
-		kept, ok := intoOption(v)
+	out := make(map[string]Value, len(rec.fields))
+	for _, f := range rec.fields {
+		kept, ok := intoOption(f.val)
 		if !ok {
 			continue
 		}
-		out[name] = copyValue(kept)
+		out[f.name] = copyValue(kept)
 	}
 	return out
 }
@@ -275,13 +303,13 @@ func intoOption(v Value) (Value, bool) {
 	if v.kind != kindRecord {
 		return v, true
 	}
-	tag, ok := v.Field("tag")
+	tag, ok := v.field("tag")
 	if !ok || tag.kind != kindString {
 		return v, true
 	}
 	switch tag.s {
 	case "Some":
-		val, ok := v.Field("value")
+		val, ok := v.field("value")
 		if !ok {
 			return Value{}, false
 		}

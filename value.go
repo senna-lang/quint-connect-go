@@ -25,17 +25,25 @@ const (
 )
 
 // Value is one ITF value. Integers are exact: JSON numbers are never read as
-// float64, and #bigint strings are kept in full. Lists, tuples, sets, maps,
-// and records stay distinct. Sets and maps are stored in canonical order.
-// MarshalJSON writes canonical tagged ITF.
+// float64, and #bigint strings are kept in full. A value that fits in int64 is
+// stored inline; a larger value is a *big.Int. AsInteger still returns a copy.
+// Lists, tuples, sets, maps, and records stay distinct. Sets and maps are
+// stored in canonical order. MarshalJSON writes canonical tagged ITF.
 type Value struct {
-	kind  kind
-	i     *big.Int
-	b     bool
-	s     string
-	elems []Value
-	pairs []pair
-	rec   map[string]Value
+	kind    kind
+	b       bool
+	indexed bool // wide record; fields are sorted by name
+	n       int64
+	i       *big.Int
+	s       string
+	elems   []Value
+	pairs   []pair
+	fields  []field
+}
+
+type field struct {
+	name string
+	val  Value
 }
 
 type pair struct {
@@ -45,13 +53,16 @@ type pair struct {
 
 // Int64 returns an exact integer value.
 func Int64(n int64) Value {
-	return Value{kind: kindInt, i: big.NewInt(n)}
+	return Value{kind: kindInt, n: n}
 }
 
 // Integer returns an exact integer value. n is copied. n must be non-nil.
 func Integer(n *big.Int) Value {
 	if n == nil {
 		panic("quintconnect: nil integer")
+	}
+	if n.IsInt64() {
+		return Value{kind: kindInt, n: n.Int64()}
 	}
 	return Value{kind: kindInt, i: new(big.Int).Set(n)}
 }
@@ -104,35 +115,41 @@ func Map(kvs ...Value) (Value, error) {
 // Record returns a record. Field names must not start with "#". fields is
 // copied. A nil map is an empty record.
 func Record(fields map[string]Value) Value {
-	rec := make(map[string]Value, len(fields))
+	if len(fields) == 0 {
+		return Value{kind: kindRecord}
+	}
+	out := make([]field, 0, len(fields))
 	for k, fv := range fields {
 		if strings.HasPrefix(k, "#") {
 			panic("quintconnect: record field starts with #")
 		}
-		rec[k] = fv
+		out = append(out, field{name: k, val: fv})
 	}
-	return Value{kind: kindRecord, rec: rec}
+	return indexRecord(out)
 }
 
 // AsInteger reports the exact integer, copied. ok is false when v is not an integer.
 func (v Value) AsInteger() (*big.Int, bool) {
-	if v.kind != kindInt || v.i == nil {
+	if v.kind != kindInt {
 		return nil, false
 	}
-	return new(big.Int).Set(v.i), true
+	if v.i != nil {
+		return new(big.Int).Set(v.i), true
+	}
+	return big.NewInt(v.n), true
 }
 
 // AsInt64 reports the integer when it fits in int64. It returns an error
 // instead of truncating.
 func (v Value) AsInt64() (int64, error) {
-	i, ok := v.AsInteger()
-	if !ok {
+	if v.kind != kindInt {
 		return 0, fmt.Errorf("quintconnect: value is not an integer")
 	}
-	if !i.IsInt64() {
-		return 0, fmt.Errorf("quintconnect: integer %s does not fit in int64", i)
+	n, ok := v.exactInt64()
+	if !ok {
+		return 0, fmt.Errorf("quintconnect: integer %s does not fit in int64", v.i)
 	}
-	return i.Int64(), nil
+	return n, nil
 }
 
 // AsString reports the string. ok is false when v is not a string.
@@ -160,7 +177,7 @@ func (v Value) Equal(o Value) bool {
 	}
 	switch v.kind {
 	case kindInt:
-		return v.i != nil && o.i != nil && v.i.Cmp(o.i) == 0
+		return v.intCmp(o) == 0
 	case kindBool:
 		return v.b == o.b
 	case kindString:
@@ -186,12 +203,12 @@ func (v Value) Equal(o Value) bool {
 		}
 		return true
 	case kindRecord:
-		if len(v.rec) != len(o.rec) {
+		if len(v.fields) != len(o.fields) {
 			return false
 		}
-		for k, fv := range v.rec {
-			ov, ok := o.rec[k]
-			if !ok || !fv.Equal(ov) {
+		for _, f := range v.fields {
+			ov, ok := o.field(f.name)
+			if !ok || !f.val.Equal(ov) {
 				return false
 			}
 		}
@@ -204,10 +221,7 @@ func (v Value) Equal(o Value) bool {
 func (v Value) String() string {
 	switch v.kind {
 	case kindInt:
-		if v.i == nil {
-			return "<invalid int>"
-		}
-		return v.i.String()
+		return v.intString()
 	case kindBool:
 		return strconv.FormatBool(v.b)
 	case kindString:
@@ -225,14 +239,11 @@ func (v Value) String() string {
 		}
 		return "{" + strings.Join(parts, ", ") + "}"
 	case kindRecord:
-		keys := make([]string, 0, len(v.rec))
-		for k := range v.rec {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
+		keys := recordKeys(v.fields)
 		parts := make([]string, len(keys))
 		for i, k := range keys {
-			parts[i] = strconv.Quote(k) + ": " + v.rec[k].String()
+			fv, _ := v.field(k)
+			parts[i] = strconv.Quote(k) + ": " + fv.String()
 		}
 		return "{" + strings.Join(parts, ", ") + "}"
 	default:
@@ -251,14 +262,49 @@ func formatSeq(open string, elems []Value, close string) string {
 // Field reports a record field. ok is false when v is not a record or the
 // field is absent.
 func (v Value) Field(name string) (Value, bool) {
-	if v.kind != kindRecord {
-		return Value{}, false
-	}
-	fv, ok := v.rec[name]
+	fv, ok := v.field(name)
 	if !ok {
 		return Value{}, false
 	}
 	return copyValue(fv), true
+}
+
+func (v Value) field(name string) (Value, bool) {
+	if v.kind != kindRecord {
+		return Value{}, false
+	}
+	fs := v.fields
+	if v.indexed {
+		i, ok := sort.Find(len(fs), func(i int) int {
+			return strings.Compare(name, fs[i].name)
+		})
+		if !ok {
+			return Value{}, false
+		}
+		return fs[i].val, true
+	}
+	for i := range fs {
+		if fs[i].name == name {
+			return fs[i].val, true
+		}
+	}
+	return Value{}, false
+}
+
+// wideRecordLimit is the field count at which a record is sorted and looked
+// up by binary search, and at which object construction stops scanning keys.
+// Smaller records stay on the linear scan: it is faster and allocates nothing.
+const wideRecordLimit = 16
+
+func indexRecord(fields []field) Value {
+	if len(fields) == 0 {
+		return Value{kind: kindRecord}
+	}
+	if len(fields) < wideRecordLimit {
+		return Value{kind: kindRecord, fields: fields}
+	}
+	sort.Slice(fields, func(i, j int) bool { return fields[i].name < fields[j].name })
+	return Value{kind: kindRecord, indexed: true, fields: fields}
 }
 
 func (v Value) cmp(o Value) int {
@@ -267,7 +313,7 @@ func (v Value) cmp(o Value) int {
 	}
 	switch v.kind {
 	case kindInt:
-		return v.i.Cmp(o.i)
+		return v.intCmp(o)
 	case kindBool:
 		if v.b == o.b {
 			return 0
@@ -292,13 +338,15 @@ func (v Value) cmp(o Value) int {
 		}
 		return len(v.pairs) - len(o.pairs)
 	case kindRecord:
-		vk, okk := recordKeys(v.rec), recordKeys(o.rec)
+		vk, okk := recordKeys(v.fields), recordKeys(o.fields)
 		n := min(len(vk), len(okk))
 		for i := range n {
 			if c := strings.Compare(vk[i], okk[i]); c != 0 {
 				return c
 			}
-			if c := v.rec[vk[i]].cmp(o.rec[okk[i]]); c != 0 {
+			fv, _ := v.field(vk[i])
+			ov, _ := o.field(okk[i])
+			if c := fv.cmp(ov); c != 0 {
 				return c
 			}
 		}
@@ -318,13 +366,58 @@ func cmpSlice(a, b []Value) int {
 	return len(a) - len(b)
 }
 
-func recordKeys(rec map[string]Value) []string {
-	keys := make([]string, 0, len(rec))
-	for k := range rec {
-		keys = append(keys, k)
+func recordKeys(fields []field) []string {
+	keys := make([]string, len(fields))
+	for i, f := range fields {
+		keys[i] = f.name
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+func (v Value) exactInt64() (int64, bool) {
+	if v.i == nil {
+		return v.n, true
+	}
+	if v.i.IsInt64() {
+		return v.i.Int64(), true
+	}
+	return 0, false
+}
+
+func (v Value) intCmp(o Value) int {
+	vn, vok := v.exactInt64()
+	on, ook := o.exactInt64()
+	if vok && ook {
+		switch {
+		case vn < on:
+			return -1
+		case vn > on:
+			return 1
+		default:
+			return 0
+		}
+	}
+	if vok {
+		if o.i.Sign() < 0 {
+			return 1
+		}
+		return -1
+	}
+	if ook {
+		if v.i.Sign() < 0 {
+			return -1
+		}
+		return 1
+	}
+	return v.i.Cmp(o.i)
+}
+
+func (v Value) intString() string {
+	if v.i != nil {
+		return v.i.String()
+	}
+	return strconv.FormatInt(v.n, 10)
 }
 
 func copyValue(v Value) Value {
@@ -338,11 +431,7 @@ func copyValue(v Value) Value {
 // sets, maps, and records stay distinct. A map that binds one key to two
 // different values is an error.
 func (v *Value) UnmarshalJSON(data []byte) error {
-	raw, err := parseJSON(data)
-	if err != nil {
-		return err
-	}
-	parsed, err := parseValue(raw)
+	parsed, err := parseOne(data)
 	if err != nil {
 		return err
 	}
@@ -398,10 +487,7 @@ func canonicalMap(pairs []pair) ([]pair, error) {
 func writeITF(buf *bytes.Buffer, v Value) error {
 	switch v.kind {
 	case kindInt:
-		if v.i == nil {
-			return fmt.Errorf("quintconnect: invalid integer")
-		}
-		quoted, err := json.Marshal(v.i.String())
+		quoted, err := json.Marshal(v.intString())
 		if err != nil {
 			return err
 		}
@@ -452,7 +538,7 @@ func writeITF(buf *bytes.Buffer, v Value) error {
 		buf.WriteString(`]}`)
 		return nil
 	case kindRecord:
-		keys := recordKeys(v.rec)
+		keys := recordKeys(v.fields)
 		buf.WriteByte('{')
 		for i, k := range keys {
 			if i > 0 {
@@ -464,7 +550,8 @@ func writeITF(buf *bytes.Buffer, v Value) error {
 			}
 			buf.Write(quoted)
 			buf.WriteByte(':')
-			if err := writeITF(buf, v.rec[k]); err != nil {
+			fv, _ := v.field(k)
+			if err := writeITF(buf, fv); err != nil {
 				return err
 			}
 		}

@@ -3,6 +3,7 @@ package quintconnect
 import (
 	"errors"
 	"math/big"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -191,25 +192,13 @@ func TestReplayRecordedNondet(t *testing.T) {
 }
 
 func TestValueEqualityIgnoresCollectionOrder(t *testing.T) {
-	a, err := parseValue(mustJSON(`{"#set":[{"#bigint":"1"},{"#bigint":"2"}]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := parseValue(mustJSON(`{"#set":[{"#bigint":"2"},{"#bigint":"1"}]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
+	a := mustValue(`{"#set":[{"#bigint":"1"},{"#bigint":"2"}]}`)
+	b := mustValue(`{"#set":[{"#bigint":"2"},{"#bigint":"1"}]}`)
 	if !a.Equal(b) {
 		t.Fatalf("sets %s and %s", a, b)
 	}
-	ma, err := parseValue(mustJSON(`{"#map":[[{"#bigint":"1"},true],[{"#bigint":"2"},false]]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	mb, err := parseValue(mustJSON(`{"#map":[[{"#bigint":"2"},false],[{"#bigint":"1"},true]]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
+	ma := mustValue(`{"#map":[[{"#bigint":"1"},true],[{"#bigint":"2"},false]]}`)
+	mb := mustValue(`{"#map":[[{"#bigint":"2"},false],[{"#bigint":"1"},true]]}`)
 	if !ma.Equal(mb) {
 		t.Fatalf("maps %s and %s", ma, mb)
 	}
@@ -219,9 +208,9 @@ func itf(states ...string) string {
 	return `{"#meta":{"format":"ITF"},"states":[` + strings.Join(states, ",") + `]}`
 }
 
-func mustJSON(s string) any {
-	v, err := parseJSON([]byte(s))
-	if err != nil {
+func mustValue(s string) Value {
+	var v Value
+	if err := v.UnmarshalJSON([]byte(s)); err != nil {
 		panic(err)
 	}
 	return v
@@ -287,7 +276,11 @@ type spy struct {
 }
 
 func (s *spy) Step(action string, picks map[string]Value) error {
-	names := recordKeys(mapFromPicks(picks))
+	names := make([]string, 0, len(picks))
+	for name := range picks {
+		names = append(names, name)
+	}
+	sort.Strings(names)
 	parts := make([]string, len(names))
 	for i, name := range names {
 		parts[i] = name + "=" + picks[name].String()
@@ -310,4 +303,178 @@ func (s *spy) Observe() (map[string]Value, error) {
 	return map[string]Value{"count": Integer(s.count)}, nil
 }
 
-func mapFromPicks(picks map[string]Value) map[string]Value { return picks }
+func TestReplayMalformedLaterTraceBeforeAction(t *testing.T) {
+	good := itf(`{"count":{"#bigint":"0"},"mbt::actionTaken":"init","mbt::nondetPicks":{}}`)
+	var built int
+	err := Replay([][]byte{[]byte(good), []byte(`{`)}, func() Driver {
+		built++
+		return &fixed{count: Int64(0)}
+	}, Config{Observe: []string{"count"}})
+	if built != 0 {
+		t.Fatalf("driver constructed %d times before later-trace validation", built)
+	}
+	if err == nil || !strings.Contains(err.Error(), "trace 1") {
+		t.Fatalf("err = %v", err)
+	}
+
+	bad := itf(`{"count":1.5,"mbt::actionTaken":"init","mbt::nondetPicks":{}}`)
+	err = Replay([][]byte{[]byte(good), []byte(bad)}, func() Driver {
+		built++
+		return &fixed{count: Int64(0)}
+	}, Config{Observe: []string{"count"}})
+	if built != 0 || !errors.Is(err, ErrUnsupportedType) || !strings.Contains(err.Error(), "trace 1") {
+		t.Fatalf("later unsupported: built %d err %v", built, err)
+	}
+}
+
+func TestReplayActionBeforeObservation(t *testing.T) {
+	var log []string
+	raw := itf(`{"mbt::actionTaken":"init","mbt::nondetPicks":{}}`)
+	err := Replay([][]byte{[]byte(raw)}, func() Driver {
+		return &orderDriver{log: &log}
+	}, Config{Observe: []string{"count"}})
+	var miss *MissingObservationError
+	if !errors.As(err, &miss) || miss.Side != "trace" || miss.Step != 0 {
+		t.Fatalf("err = %v", err)
+	}
+	if strings.Join(log, ",") != "step" {
+		t.Fatalf("order = %v", log)
+	}
+
+	log = nil
+	raw = itf(`{"count":{"#bigint":"0"},"mbt::actionTaken":"init","mbt::nondetPicks":{}}`)
+	err = Replay([][]byte{[]byte(raw)}, func() Driver {
+		return &orderDriver{log: &log, omit: true}
+	}, Config{Observe: []string{"count"}})
+	if !errors.As(err, &miss) || miss.Side != "driver" {
+		t.Fatalf("driver missing: %v", err)
+	}
+	if strings.Join(log, ",") != "step,observe" {
+		t.Fatalf("order = %v", log)
+	}
+
+	log = nil
+	err = Replay([][]byte{[]byte(raw)}, func() Driver {
+		return &orderDriver{log: &log, failStep: true}
+	}, Config{Observe: []string{"count"}})
+	if err == nil || strings.Join(log, ",") != "step" {
+		t.Fatalf("step failure order %v err %v", log, err)
+	}
+}
+
+func TestReplayPickMapRetained(t *testing.T) {
+	raw := []byte(itf(
+		`{"count":{"#bigint":"0"},"mbt::actionTaken":"init","mbt::nondetPicks":{}}`,
+		`{"count":{"#bigint":"2"},"mbt::actionTaken":"step","mbt::nondetPicks":{"n":{"tag":"Some","value":{"#bigint":"2"}}}}`,
+	))
+	var kept []map[string]Value
+	err := Replay([][]byte{raw}, func() Driver {
+		return &retainPicks{kept: &kept, count: big.NewInt(0)}
+	}, Config{Observe: []string{"count"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(kept) != 2 || kept[0] == nil || kept[1] == nil {
+		t.Fatalf("picks = %#v", kept)
+	}
+	kept[1]["n"] = Int64(9)
+	kept[1]["extra"] = Bool(true)
+	if _, ok := kept[0]["n"]; ok {
+		t.Fatal("init map aliased the later pick map")
+	}
+	again := append([]map[string]Value(nil), kept...)
+	kept = nil
+	if err := Replay([][]byte{raw}, func() Driver {
+		return &retainPicks{kept: &kept, count: big.NewInt(0)}
+	}, Config{Observe: []string{"count"}}); err != nil {
+		t.Fatal(err)
+	}
+	if kept[1]["n"].Equal(again[1]["n"]) {
+		t.Fatal("retained mutation leaked into the next replay")
+	}
+}
+
+func TestReplayStatePathHidesReservedRoot(t *testing.T) {
+	raw := itf(`{"box":{"count":{"#bigint":"3"}},"count":{"#bigint":"9"},"mbt::actionTaken":"init","mbt::nondetPicks":{}}`)
+	err := Replay([][]byte{[]byte(raw)}, func() Driver {
+		return &fixed{count: Int64(3)}
+	}, Config{Observe: []string{"count"}, StatePath: []string{"box"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = Replay([][]byte{[]byte(raw)}, func() Driver {
+		return &fixed{count: Int64(0)}
+	}, Config{Observe: []string{"mbt::actionTaken"}})
+	var miss *MissingObservationError
+	if !errors.As(err, &miss) || miss.Side != "trace" || miss.Field != "mbt::actionTaken" {
+		t.Fatalf("reserved root: %v", err)
+	}
+}
+
+func TestReplayValidatesUnobservedStateField(t *testing.T) {
+	raw := itf(`{"count":{"#bigint":"0"},"extra":1.5,"mbt::actionTaken":"init","mbt::nondetPicks":{}}`)
+	var built int
+	err := Replay([][]byte{[]byte(raw)}, func() Driver {
+		built++
+		return &fixed{count: Int64(0)}
+	}, Config{Observe: []string{"count"}})
+	if built != 0 || !errors.Is(err, ErrUnsupportedType) {
+		t.Fatalf("unobserved field: built %d err %v", built, err)
+	}
+	raw = itf(`{"#meta":{"n":1.5},"count":{"#bigint":"0"},"mbt::actionTaken":"init","mbt::nondetPicks":{}}`)
+	built = 0
+	err = Replay([][]byte{[]byte(raw)}, func() Driver {
+		built++
+		return &fixed{count: Int64(0)}
+	}, Config{Observe: []string{"count"}})
+	if err != nil || built != 1 {
+		t.Fatalf("meta float: built %d err %v", built, err)
+	}
+}
+
+type orderDriver struct {
+	log      *[]string
+	omit     bool
+	failStep bool
+}
+
+func (d *orderDriver) Step(string, map[string]Value) error {
+	*d.log = append(*d.log, "step")
+	if d.failStep {
+		return errors.New("step failed")
+	}
+	return nil
+}
+
+func (d *orderDriver) Observe() (map[string]Value, error) {
+	*d.log = append(*d.log, "observe")
+	if d.omit {
+		return map[string]Value{}, nil
+	}
+	return map[string]Value{"count": Int64(0)}, nil
+}
+
+type retainPicks struct {
+	kept  *[]map[string]Value
+	count *big.Int
+}
+
+func (d *retainPicks) Step(action string, picks map[string]Value) error {
+	*d.kept = append(*d.kept, picks)
+	picks["touched"] = Bool(true)
+	switch action {
+	case "init":
+		d.count = big.NewInt(0)
+	case "step":
+		n, ok := picks["n"].AsInteger()
+		if !ok {
+			return errors.New("missing n")
+		}
+		d.count = new(big.Int).Add(d.count, n)
+	}
+	return nil
+}
+
+func (d *retainPicks) Observe() (map[string]Value, error) {
+	return map[string]Value{"count": Integer(d.count)}, nil
+}
