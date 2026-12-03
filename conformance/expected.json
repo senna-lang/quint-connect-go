@@ -1,0 +1,21 @@
+{
+  "quint": "0.34.0",
+  "quint_connect": "0.1.2",
+  "quint_connect_sha": "3101ef653fe2a844657aabfb91374f7950980c24",
+  "observe": ["count"],
+  "drivers": {
+    "healthy": "pass",
+    "broken-init": {"first_mismatch_step": 0},
+    "broken-second-add": {"first_mismatch_step": 2}
+  },
+  "driver_contract": {
+    "healthy": "Init stores 0; each Add adds the recorded n",
+    "broken-init": "Init stores 1; each Add adds the recorded n",
+    "broken-second-add": "Init stores 0; the second Add adds n+1; earlier Adds add n"
+  },
+  "runs": [
+    {"fixture": "named-test_0.itf.json", "quint_mode": "test", "extract": "act"},
+    {"fixture": "simulation_0.itf.json", "quint_mode": "run", "extract": "act"},
+    {"fixture": "simulation_0.itf.json", "quint_mode": "run", "extract": "mbt"}
+  ]
+}

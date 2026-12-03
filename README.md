@@ -1,0 +1,91 @@
+# quint-connect-go
+
+Go 1.26 replay of [Quint](https://github.com/quint-co/quint) model-based-testing traces against a real implementation. Module `github.com/senna-lang/quint-connect-go`. Standard library only.
+
+The library does not interpret Quint and does not run the model checker. Quint CLI writes an [ITF](https://apalache-mc.org/docs/adr/015adr-trace.html) trace; `Replay` feeds that trace to a driver and compares required observations. A Go user does not need Rust.
+
+Compatibility with [quint-connect](https://github.com/quint-co/quint-connect) v0.1.2 (`3101ef653fe2a844657aabfb91374f7950980c24`) means the same fixture bytes, the same observation, and an equivalent driver produce the same pass or the same first mismatching step. It does not mean the same Rust types or macros.
+
+## Scope
+
+In:
+
+- One fresh driver per trace.
+- Recorded `nondet` picks. `Some` is unwrapped and `None` is omitted. The driver must not draw the choice again.
+- Required observations after init and every later step. A missing observation on either side is a failure, not a pass.
+- Empty corpus, blank input, and a trace with no states are failures.
+- Unsupported values (`null`, non-integer JSON numbers, `#unserializable`, unknown `#` tags, and a map key bound to two values) are failures.
+- Integers stay exact. JSON numbers are not read as `float64`. Bool, string, list, tuple, set, map, and record are preserved and stay distinct. See Values.
+
+Out:
+
+- Generating traces. Use the Quint CLI.
+- Reimplementing Quint, Apalache, or TLC.
+- A Rust toolchain for library users. The reference command below is optional and local.
+- A finite-trace pass as proof of global equivalence.
+
+`quint test` does not emit `mbt::actionTaken` or `mbt::nondetPicks`. `quint run --mbt` does. A specification that must drive both records the action as a sum type; set `Config.ActionPath` to that variable. That is the same path quint-connect reads when `Driver::config` sets `nondet`. Leave `ActionPath` empty to read the MBT variables.
+
+## Use
+
+```go
+err := quintconnect.Replay(traces, func() quintconnect.Driver {
+    return &App{}
+}, quintconnect.Config{Observe: []string{"count"}})
+```
+
+`traces` is one ITF file per element, the bytes Quint wrote. `*MismatchError.Step` is the 0-based state index of the first difference, the same index quint-connect logs as `[Step N]`.
+
+`example/` is a consumer module. It replays the committed simulation trace through the MBT variables.
+
+## Values
+
+Scoped to the ITF forms Quint traces use for finite values. Not a Quint interpreter, and not a trace-envelope codec. `#meta` is trace metadata and is omitted from the value. A variant is a record with `tag` and `value`.
+
+Supported: bool, string, exact integer, list, tuple, set, map, record.
+
+Not supported, and a replay failure: `null`, non-integer JSON numbers (`1.5`, `1e2`), `#unserializable`, unknown `#` tags, and a `#map` that binds one key to two different values.
+
+`Int64`, `Integer`, `String`, and `Bool` build scalars. `AsInteger`, `AsInt64`, `AsString`, and `AsBool` read them. `List`, `Tuple`, `Set`, `Map`, and `Record` build collections. `Field` reads a record field. `UnmarshalJSON` and `MarshalJSON` decode and encode one value.
+
+Integers are exact. JSON numbers are not read as `float64`. `#bigint` strings are kept in full. `MarshalJSON` always writes `{"#bigint":"<decimal>"}`, never a JSON number. A JSON integer literal and the same `#bigint` compare equal.
+
+List, tuple, set, map, and record stay distinct after a round trip. Sets and maps compare and marshal without regard to input order. A repeated set element is one element. A repeated map key with the same value is one entry. Conflicting map values are an error, not a silent first-wins or last-wins. quint-connect's `itf` crate last-wins on conflicting keys; this library does not, because a silent choice would hide an ambiguous observation. Build observations from driver state. Copying the trace's expected JSON into `Observe` does not test the implementation.
+
+
+## Corpus
+
+`conformance/counter.qnt` is the shared specification. `conformance/traces/` holds two traces written by the installed Quint **0.34.0** (default rust backend, evaluator v0.8.0 bundled with that release):
+
+| file | command |
+| --- | --- |
+| `traces/named-test_0.itf.json` | `quint test counter.qnt --match '^namedTest$' --seed 1 --max-samples 1 --out-itf traces/named-test_{seq}.itf.json --verbosity 0` |
+| `traces/simulation_0.itf.json` | `quint run counter.qnt --mbt --seed 1 --max-samples 1 --n-traces 1 --max-steps 2 --init init --step step --out-itf traces/simulation_{seq}.itf.json --verbosity 0` |
+
+Run them from `conformance/`, or run `conformance/generate.sh`. `#meta.timestamp` and `#meta.description` change when the commands are repeated. For this seed and these bounds the states do not. Seed `1` records pick `n = 2` on both adds, so the states are `count = 0, 2, 4`.
+
+`conformance/expected.json` is the language-independent outcome for three drivers, on both traces via the `act` sum type and on the simulation trace via `mbt::` variables:
+
+| driver | contract | outcome |
+| --- | --- | --- |
+| `healthy` | Init stores 0; each Add adds recorded `n` | pass |
+| `broken-init` | Init stores 1 | first mismatch step 0 |
+| `broken-second-add` | the second Add adds `n+1` | first mismatch step 2 |
+
+## Reference comparison
+
+`scripts/compare-reference` builds quint-connect at the pinned revision and calls `quint_connect::runner::run_test`. A `quint` shim on `PATH` copies the fixture into the runner's `--out-itf` directory. The official runner parses those bytes and compares state. This repository does not contain a second Rust state checker.
+
+The script always runs `cargo build --locked --release` with `QUINT_VERBOSE=1`. It does not skip the build because `target/` already contains a binary or a stamp. Cargo's incremental compilation still applies, so a source or pin change is rebuilt. `--locked` refuses a missing or stale `conformance/reference/Cargo.lock`. That lockfile is tracked; a clean checkout resolves the same pin. `QUINT_VERBOSE` is compile-time inside quint-connect (`option_env!`). The script exports it for every build. The reference crate's `build.rs` refuses to compile without it.
+
+The script checks that the shim hashed the fixture, and that Go and the official runner both match `expected.json`. It needs Go, Rust, Cargo, Python 3, and network access the first time Cargo fetches the pin.
+
+```sh
+./scripts/compare-reference
+```
+
+Library users do not need Rust or this command. CI's `test` job runs `go test` on Go 1.26 and does not install Rust. A separate job runs this comparison with Rust and Python.
+
+## Finite traces, not global equivalence
+
+`Replay` checks the finite traces in the corpus, after init and every later step. A nil error means those steps matched. It does not mean the implementation is equivalent to the specification for every behavior. No finite trace set establishes global equivalence.

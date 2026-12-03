@@ -1,0 +1,24 @@
+#!/bin/sh
+# Stand-in for the quint CLI. quint-connect's official runner shells out to
+# `quint` and then replays whatever ITF files that command wrote. This shim
+# writes the committed fixture bytes and does not generate a trace.
+set -eu
+fixture=${QCG_FIXTURE:?QCG_FIXTURE}
+log=${QCG_SHIM_LOG:?QCG_SHIM_LOG}
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--out-itf" ]; then
+    out=$arg
+  fi
+  prev=$arg
+done
+if [ -z "$out" ]; then
+  echo "quint-shim: missing --out-itf" >&2
+  exit 1
+fi
+dir=$(dirname "$out")
+mkdir -p "$dir"
+cp "$fixture" "$dir/fixture.itf.json"
+openssl dgst -sha256 "$fixture" | awk '{print $NF}' > "$log"
+exit 0

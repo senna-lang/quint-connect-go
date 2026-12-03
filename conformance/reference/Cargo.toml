@@ -1,0 +1,10 @@
+[package]
+name = "quint-connect-go-reference"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow = "1"
+quint-connect = { git = "https://github.com/quint-co/quint-connect", rev = "3101ef653fe2a844657aabfb91374f7950980c24" }
+serde = { version = "1", features = ["derive"] }

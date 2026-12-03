@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Replay the committed fixtures with this module and with quint-connect 0.1.2.
+
+The Rust side calls quint_connect::runner::run_test. A PATH shim named quint
+writes the fixture bytes into the runner's output directory, so the official
+check_state sees those bytes. This script does not compare states itself.
+
+The pin is compiled on every run: cargo build --locked --release with
+QUINT_VERBOSE=1. An existing target/ binary or stamp is not a reason to skip.
+Cargo still compiles incrementally, so a source or lock change is picked up.
+--locked fails if Cargo.lock is missing or does not match Cargo.toml, which is
+what a clean checkout must reproduce. QUINT_VERBOSE is compile-time inside
+quint-connect (option_env!). This script exports it for every build.
+"""
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+EXPECTED = ROOT / "conformance" / "expected.json"
+REF = ROOT / "conformance" / "reference"
+SHIM = REF / "shim"
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+STEP = re.compile(r"\[Step (\d+)\]")
+SHA = "3101ef653fe2a844657aabfb91374f7950980c24"
+
+
+def run(cmd, **kwargs):
+    return subprocess.run(cmd, check=False, text=True, **kwargs)
+
+
+def version(cmd):
+    exe = shutil.which(cmd[0])
+    if not exe:
+        return f"{cmd[0]}: not installed"
+    proc = run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    line = (proc.stdout or "").strip().splitlines()
+    return line[0] if line else f"{cmd[0]}: exit {proc.returncode}"
+
+
+def outcome_from_expected(raw):
+    if isinstance(raw, str):
+        if raw != "pass":
+            raise SystemExit(f"bad expected outcome {raw!r}")
+        return "pass"
+    return f"mismatch {raw['first_mismatch_step']}"
+
+
+def rust_outcome(stderr, code):
+    text = ANSI.sub("", stderr)
+    if code == 0 and "[OK]" in text:
+        return "pass"
+    steps = STEP.findall(text)
+    if "State invariant failed" in text and steps:
+        return f"mismatch {steps[-1]}"
+    return f"error exit={code}"
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    h.update(path.read_bytes())
+    return h.hexdigest()
+
+
+def require_lock():
+    lock = REF / "Cargo.lock"
+    rel = "conformance/reference/Cargo.lock"
+    if not lock.is_file():
+        raise SystemExit(f"missing {rel}; a clean checkout cannot reproduce the pin")
+    if SHA not in lock.read_text():
+        raise SystemExit(f"{rel} does not record quint-connect {SHA}")
+    if shutil.which("git") is None:
+        raise SystemExit("git is required to confirm Cargo.lock is not ignored")
+    ignored = run(["git", "check-ignore", "-q", "--", rel])
+    if ignored.returncode == 0:
+        raise SystemExit(f"{rel} is gitignored; track the lockfile")
+    head = run(["git", "rev-parse", "--verify", "HEAD"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if head.returncode != 0:
+        return
+    tracked = run(
+        ["git", "ls-files", "--error-unmatch", "--", rel],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if tracked.returncode != 0:
+        raise SystemExit(f"{rel} is not tracked; a clean checkout would not reproduce the pin")
+
+
+def main():
+    os.chdir(ROOT)
+    exp = json.loads(EXPECTED.read_text())
+    if exp["quint_connect_sha"] != SHA:
+        raise SystemExit("expected.json SHA drifted from the pinned runner")
+
+    print(version(["go", "version"]))
+    print(version(["quint", "--version"]))
+    print(version(["rustc", "--version"]))
+    print(version(["cargo", "--version"]))
+    print(f"quint-connect: {SHA}")
+    print(f"expected quint: {exp['quint']}")
+
+    go_bin = ROOT / "conformance" / "reference" / "target" / "outcome"
+    built = run(["go", "build", "-o", str(go_bin), "./cmd/outcome"])
+    if built.returncode != 0:
+        raise SystemExit("go build ./cmd/outcome failed")
+
+    require_lock()
+    env = os.environ.copy()
+    env["QUINT_VERBOSE"] = "1"
+    # A previous version of this script skipped the build when this stamp and
+    # the binary both existed. Remove it so it cannot be mistaken for a cache key.
+    stamp = REF / "target" / "qcg-verbose-1"
+    try:
+        stamp.unlink()
+    except FileNotFoundError:
+        pass
+    print(f"cargo build --locked --release (QUINT_VERBOSE=1, pin {SHA})")
+    build = run(
+        [
+            "cargo",
+            "build",
+            "--locked",
+            "--release",
+            "--manifest-path",
+            str(REF / "Cargo.toml"),
+        ],
+        env=env,
+    )
+    if build.returncode != 0:
+        raise SystemExit("cargo build --locked failed")
+    rust_bin = REF / "target" / "release" / "quint-connect-go-reference"
+    if not rust_bin.is_file():
+        raise SystemExit("cargo build --locked did not produce the reference binary")
+
+    spec = str((ROOT / "conformance" / "counter.qnt").resolve())
+    failures = 0
+    drivers = list(exp["drivers"])
+    for run_spec in exp["runs"]:
+        fixture = (ROOT / "conformance" / "traces" / run_spec["fixture"]).resolve()
+        digest = sha256(fixture)
+        for driver in drivers:
+            want = outcome_from_expected(exp["drivers"][driver])
+            go = run(
+                [str(go_bin), "-fixture", str(fixture), "-driver", driver, "-extract", run_spec["extract"]],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            got_go = (go.stdout or "").strip()
+            if go.returncode != 0:
+                got_go = "error"
+            with tempfile.TemporaryDirectory() as tmp:
+                log = Path(tmp) / "shim.sha"
+                rust_env = env.copy()
+                rust_env["PATH"] = str(SHIM) + os.pathsep + rust_env.get("PATH", "")
+                rust_env["QCG_FIXTURE"] = str(fixture)
+                rust_env["QCG_SHIM_LOG"] = str(log)
+                rust_env["QCG_SPEC"] = spec
+                rust_env["QCG_MODE"] = run_spec["quint_mode"]
+                rust_env["QCG_DRIVER"] = driver
+                rust_env["QCG_EXTRACT"] = run_spec["extract"]
+                rust = run(
+                    [str(rust_bin)],
+                    env=rust_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                got_rust = rust_outcome(rust.stderr or "", rust.returncode)
+                shim_ok = log.is_file() and log.read_text().strip() == digest
+            status = "ok" if got_go == want and got_rust == want and shim_ok else "FAIL"
+            if status != "ok":
+                failures += 1
+            print(
+                f"{status} {run_spec['fixture']} {run_spec['extract']} {driver}: "
+                f"go={got_go} rust={got_rust} expected={want} shim={shim_ok}"
+            )
+            if status != "ok" and rust.returncode != 0:
+                if got_rust.startswith("error") and "[Step " not in ANSI.sub("", rust.stderr or ""):
+                    print("  rust: log has no [Step N]; quint-connect was not compiled with QUINT_VERBOSE=1")
+                tail = ANSI.sub("", rust.stderr or "").strip().splitlines()[-8:]
+                for line in tail:
+                    print("  rust:", line)
+    if failures:
+        raise SystemExit(f"{failures} comparison(s) failed")
+    print("reference comparison passed")
+
+
+if __name__ == "__main__":
+    main()

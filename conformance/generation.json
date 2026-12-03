@@ -1,0 +1,12 @@
+{
+  "quint": "0.34.0",
+  "backend": "rust",
+  "evaluator": "v0.8.0",
+  "seed": "1",
+  "working_directory": "conformance",
+  "note": "#meta.timestamp and #meta.description are wall-clock and change when the commands are repeated. State payloads for this seed and these bounds do not.",
+  "commands": {
+    "named-test": "quint test counter.qnt --match '^namedTest$' --seed 1 --max-samples 1 --out-itf traces/named-test_{seq}.itf.json --verbosity 0",
+    "simulation": "quint run counter.qnt --mbt --seed 1 --max-samples 1 --n-traces 1 --max-steps 2 --init init --step step --out-itf traces/simulation_{seq}.itf.json --verbosity 0"
+  }
+}
