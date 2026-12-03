@@ -2,8 +2,6 @@
 
 Check whether your Go implementation behaves as its [Quint](https://github.com/quint-co/quint) specification predicts. Replay calls your Go code with the inputs recorded by Quint and compares the state or side effects you read from that code with the model’s expected values after each step, including initialization.
 
-The [three-step counter benchmark](#replay-latency) takes about 10 µs on an Apple M2, including decoding, executing the Go code, and checking its state.
-
 The Go 1.26 library uses only the standard library. Generate [ITF](https://apalache-mc.org/docs/adr/015adr-trace.html) traces with the Quint CLI; replay them with `go test`. Rust is not required.
 
 Compatibility with [quint-connect](https://github.com/quint-co/quint-connect) v0.1.2 (`3101ef653fe2a844657aabfb91374f7950980c24`) means the same fixture bytes, the same observation, and an equivalent driver produce the same pass or the same first mismatching step. It does not mean the same Rust types or macros.
@@ -60,16 +58,6 @@ Optional: to generate a fresh trace after changing the model, run this from the 
 npx --yes --package=@informalsystems/quint@0.34.0 quint run conformance/counter.qnt \
   --mbt --seed 1 --max-samples 1 --n-traces 1 --max-steps 2 \
   --init init --step step --out-itf 'conformance/traces/simulation_{seq}.itf.json'
-```
-
-## Replay latency
-
-**About 10 µs per three-step replay** in the [counter benchmark](conformance/replay_bench_test.go) on an Apple M2. Each run decodes the [900-byte ITF trace](conformance/traces/simulation_0.itf.json), initializes a fresh Go counter, applies two additions using the recorded inputs, and checks the observed count after each operation. No replay result is cached.
-
-The median was 9.90 µs across five benchmark runs with Go 1.26.0 (`darwin/arm64`, one logical CPU). This excludes file I/O and trace generation. Larger traces or more expensive Go operations have different costs. To measure your machine:
-
-```sh
-go test ./conformance -run='^$' -bench='^BenchmarkReplaySim$/^healthy$/^1$' -cpu=1 -benchtime=150ms -count=5 -benchmem
 ```
 
 ## Scope
