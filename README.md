@@ -1,8 +1,10 @@
 # quint-connect-go
 
-Go 1.26 replay of [Quint](https://github.com/quint-co/quint) model-based-testing traces against a real implementation. Module `github.com/senna-lang/quint-connect-go`. Standard library only.
+Check whether your Go implementation behaves as its [Quint](https://github.com/quint-co/quint) specification predicts. Replay calls your Go code with the inputs recorded by Quint and compares the state or side effects you read from that code with the model’s expected values after each step, including initialization.
 
-The library does not interpret Quint and does not run the model checker. Quint CLI writes an [ITF](https://apalache-mc.org/docs/adr/015adr-trace.html) trace; `Replay` feeds that trace to a driver and compares required observations. A Go user does not need Rust.
+For example, the [counter driver](example/counter_test.go) adds the recorded `n` to its own counter and reports the resulting count. If the Go code adds one too many on the second addition, replay reports the first mismatch at step 2. If the driver omits the count, replay reports a missing observation instead of treating the step as a match.
+
+The Go 1.26 library uses only the standard library. Generate [ITF](https://apalache-mc.org/docs/adr/015adr-trace.html) traces with the Quint CLI; replay them with `go test`. Rust is not required.
 
 Compatibility with [quint-connect](https://github.com/quint-co/quint-connect) v0.1.2 (`3101ef653fe2a844657aabfb91374f7950980c24`) means the same fixture bytes, the same observation, and an equivalent driver produce the same pass or the same first mismatching step. It does not mean the same Rust types or macros.
 
