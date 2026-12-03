@@ -2,49 +2,65 @@
 
 Check whether your Go implementation behaves as its [Quint](https://github.com/quint-co/quint) specification predicts. Replay calls your Go code with the inputs recorded by Quint and compares the state or side effects you read from that code with the model’s expected values after each step, including initialization.
 
-For example, the [counter driver](example/counter_test.go) adds the recorded `n` to its own counter and reports the resulting count. If the Go code adds one too many on the second addition, replay reports the first mismatch at step 2. If the driver omits the count, replay reports a missing observation instead of treating the step as a match.
+On `main`, the [three-step counter benchmark](#replay-latency) takes about 10 µs including decoding, executing the Go code, and checking its state. This measurement is not for the `v0.1.1` release.
 
 The Go 1.26 library uses only the standard library. Generate [ITF](https://apalache-mc.org/docs/adr/015adr-trace.html) traces with the Quint CLI; replay them with `go test`. Rust is not required.
 
 Compatibility with [quint-connect](https://github.com/quint-co/quint-connect) v0.1.2 (`3101ef653fe2a844657aabfb91374f7950980c24`) means the same fixture bytes, the same observation, and an equivalent driver produce the same pass or the same first mismatching step. It does not mean the same Rust types or macros.
 
-## Quick start: from installation to a passing Go test
+## Install
 
-**1. Install the driver.** In an existing Go 1.26+ module, run `go get github.com/senna-lang/quint-connect-go@v0.1.1`. To try it in a fresh module instead:
-
-```sh
-mkdir quint-counter-demo && cd quint-counter-demo
-go mod init example.com/quint-counter-demo
-go get github.com/senna-lang/quint-connect-go@v0.1.1
-```
-
-**2. Get the counter example.** The [Quint model](conformance/counter.qnt) starts at zero and adds a nondeterministically chosen `n`. The [Go test](example/counter_test.go) decodes that recorded `n`, applies it to a separate Go counter, and reports the counter's actual value. Download both files and a trace generated from the model:
+From an existing Go 1.26+ module:
 
 ```sh
-base=https://raw.githubusercontent.com/senna-lang/quint-connect-go/v0.1.1
-mkdir -p example conformance/traces
-curl -fsSL "$base/example/counter_test.go" -o example/counter_test.go
-curl -fsSL "$base/conformance/counter.qnt" -o conformance/counter.qnt
-curl -fsSL "$base/conformance/traces/simulation_0.itf.json" -o conformance/traces/simulation_0.itf.json
+go get github.com/senna-lang/quint-connect-go@latest
 ```
 
-**3. Run the test.** No Quint CLI or Rust toolchain is needed to replay the saved trace:
+## Usage
+
+Generate an ITF trace from your specification with `quint run --mbt` and save it under `testdata/` in the Go package you want to test. Write a test driver with two methods:
+
+- `Step(action, picks)` calls your Go implementation using the **recorded** inputs. For example, the [counter driver](example/counter_test.go) resets on `init` and adds the recorded `n` on `step`; it does not choose a new `n`.
+- `Observe()` reads the implementation's **actual** state or side effects. The counter returns its current value under `"count"`, the model variable the test checks.
+
+In `counter_test.go`, pass the trace and a fresh driver factory to `Replay`. Here `Counter` is the driver described above:
+
+```go
+func TestCounter(t *testing.T) {
+    raw, err := os.ReadFile("testdata/counter.itf.json")
+    if err != nil {
+        t.Fatal(err)
+    }
+    err = quintconnect.Replay([][]byte{raw}, func() quintconnect.Driver {
+        return &Counter{}
+    }, quintconnect.Config{Observe: []string{"count"}})
+    if err != nil {
+        t.Fatal(err)
+    }
+}
+```
+
+Import `os`, `testing`, and `quintconnect "github.com/senna-lang/quint-connect-go"`. Run `go test -v .` in that package. Replay checks `count` after init and after every operation. A `*MismatchError` identifies the first differing step (starting at zero); a missing required value is an error, not a pass.
+
+## Try the example
+
+To try the [counter model](conformance/counter.qnt) and [complete Go test](example/counter_test.go) without writing a driver or installing the Quint CLI, replay the included trace:
 
 ```sh
-go test ./example -run '^TestSimulationTrace$' -count=1 -v
+git clone --branch v0.1.1 https://github.com/senna-lang/quint-connect-go.git
+cd quint-connect-go
+(cd example && go test -run '^TestSimulationTrace$' -count=1 -v)
 ```
 
-Expect `PASS`: the Go counter matches the model after init and both additions. To see what a failure looks like, change `c.n += n` to `c.n += n + 1` in `example/counter_test.go` and rerun. The first addition fails at step 1: the model expects `2`, but Go reports `3`. Undo the change before continuing.
+Expect `PASS`. To see a mismatch, change `c.n += n` to `c.n += n + 1` in `example/counter_test.go` and rerun. The first addition fails at step 1: the model expects `2`, but Go reports `3`.
 
-**4. Regenerate the trace when the model changes.** With Node.js and npm installed, run this from the demo module root, then rerun the Go test:
+Optional: to generate a fresh trace after changing the model, run this from the cloned repository root with Node.js and npm installed:
 
 ```sh
 npx --yes --package=@informalsystems/quint@0.34.0 quint run conformance/counter.qnt \
   --mbt --seed 1 --max-samples 1 --n-traces 1 --max-steps 2 \
   --init init --step step --out-itf 'conformance/traces/simulation_{seq}.itf.json'
 ```
-
-**Use your own implementation.** In the example's `Step`, replace the counter update with a call to your Go API using the recorded picks. In `Observe`, read the result from your implementation, not the expected value from the trace. Pass each trace file's bytes to `Replay`, supply a factory that creates a fresh driver per trace, and list the required model variables in `Config.Observe`. A `*MismatchError` gives the zero-based step of the first observed difference; a missing required value is a separate error.
 
 ## Replay latency
 
