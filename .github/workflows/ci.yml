@@ -14,7 +14,15 @@ jobs:
           go-version: "1.26.0"
       # Rust is optional for Go consumers. This job does not install it.
       - run: go test ./...
-      - run: go test ./...
+      - run: go test -count=1 ./...
+        working-directory: example
+        env:
+          QUINT_MBT_FIXTURE_ONLY: "1"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install -g @informalsystems/quint@0.34.0
+      - run: go test -count=1 -run '^TestSimulationTrace$' .
         working-directory: example
 
   reference:

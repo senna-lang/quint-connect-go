@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/senna-lang/quint-connect-go"
+	"github.com/senna-lang/quint-connect-go/mbt"
 )
 
 // Counter is a stand-in for a real implementation. It applies the action
@@ -47,16 +48,16 @@ type errString string
 
 func (e errString) Error() string { return string(e) }
 
+// QUINT_MBT_FIXTURE_ONLY=1 replays the saved trace and does not invoke Quint.
 func TestSimulationTrace(t *testing.T) {
-	path := filepath.Join("..", "conformance", "traces", "simulation_0.itf.json")
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = quintconnect.Replay([][]byte{raw}, func() quintconnect.Driver {
+	mbt.Run(t, func() quintconnect.Driver {
 		return &Counter{}
-	}, quintconnect.Config{Observe: []string{"count"}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	}, mbt.Options{
+		Model:       filepath.Join("..", "conformance", "counter.qnt"),
+		Replay:      quintconnect.Config{Observe: []string{"count"}},
+		Fixtures:    []string{filepath.Join("..", "conformance", "traces", "simulation_0.itf.json")},
+		FixtureOnly: os.Getenv("QUINT_MBT_FIXTURE_ONLY") == "1",
+		MaxSamples:  1,
+		MaxSteps:    2,
+	})
 }
