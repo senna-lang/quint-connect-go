@@ -1,15 +1,16 @@
 // Package mbt generates Quint traces from Go tests and replays them.
 //
-// Run is the helper downstream tests call. It invokes the pinned Quint CLI,
-// replays the generated ITF plus any configured fixtures through
-// quintconnect.Replay, and fails the test on error. FixtureOnly replays saved
-// traces and does not require Quint.
+// Run invokes Quint, logs the seed used for generation, and replays the
+// generated ITF plus any configured fixtures through quintconnect.Replay.
+// Generated traces can be retained for later replay. FixtureOnly replays
+// saved traces without requiring Quint.
 package mbt
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,27 +23,26 @@ import (
 )
 
 const (
-	quintVersion = "0.34.0"
-	installHint  = "npm install -g @informalsystems/quint@0.34.0"
+	defaultQuintVersion = "0.34.0"
 
-	defaultSeed       = "1"
 	defaultMaxSamples = 10
 	defaultMaxSteps   = 20
 	defaultTraces     = 1
 
-	traceBasename = "trace_{seq}.itf.json"
+	traceSequenceMarker = "{seq}"
+	traceBasename       = "trace_" + traceSequenceMarker + ".itf.json"
 )
 
 // Options configures trace generation and replay.
 //
-// Paths are relative to the test's working directory. Zero Seed, MaxSamples,
-// MaxSteps, and Traces mean "1", 10, 20, and 1. Empty Main, Init, and Step
-// leave those Quint flags unset so Quint's own defaults apply.
+// Relative paths are resolved from the test's working directory. Zero
+// MaxSamples, MaxSteps, and Traces mean 10, 20, and 1. Empty Main, Init, and
+// Step leave those Quint flags unset so Quint's own defaults apply.
 //
 // Negative MaxSamples, MaxSteps, or Traces, and a missing Model, are rejected
 // only in generation mode. FixtureOnly requires at least one fixture and
-// ignores Model, Seed, bounds, Main, Init, Step, and the Quint CLI, including
-// its presence and version.
+// ignores Model, Seed, bounds, Main, Init, Step, OutputDir, and QuintVersion.
+// It does not consult QUINT_SEED or invoke the Quint CLI.
 type Options struct {
 	// Model is the .qnt path. Required unless FixtureOnly is set.
 	Model string
@@ -57,7 +57,9 @@ type Options struct {
 	// FixtureOnly replays Fixtures and does not invoke Quint.
 	FixtureOnly bool
 
-	// Seed is the Quint --seed value. Empty means "1".
+	// Seed is the Quint --seed value. If empty, Run uses QUINT_SEED or, if
+	// that is also empty, a fresh unsigned 64-bit seed in decimal. Run logs
+	// the selected value so the run can be reproduced.
 	Seed string
 
 	// MaxSamples is --max-samples. Zero means 10. Negative is rejected
@@ -77,16 +79,28 @@ type Options struct {
 	Main string
 	Init string
 	Step string
+
+	// OutputDir is the parent for retained ITF traces. If set, Run creates
+	// the parent if needed and leaves a new private batch directory there,
+	// including on failure. If empty, Go cleans up the temporary output.
+	OutputDir string
+
+	// QuintVersion is the exact version required from quint --version.
+	// Empty means "0.34.0".
+	QuintVersion string
 }
 
 // Run generates Quint traces and replays them against newDriver.
 // It marks itself a helper and fails t on error.
 //
-// Generation mode requires Quint 0.34.0 on PATH. It runs quint run --mbt into
-// a directory from t.TempDir, then replays those traces followed by
-// opts.Fixtures in one Replay call. A missing CLI, a version mismatch, a
-// generation failure, or zero generated traces fails the test. Saved fixtures
+// Generation mode requires Quint on PATH at the version specified by
+// opts.QuintVersion. It runs quint run --mbt into a temporary directory or
+// a new batch directory under opts.OutputDir, then replays those traces
+// followed by opts.Fixtures. A missing CLI, a version mismatch, a generation
+// failure, or zero generated traces fails the test. Saved fixtures
 // are not a fallback and are not modified.
+// The trace output directory must not contain {seq}, which Quint expands
+// in the output filename template.
 func Run(t *testing.T, newDriver func() quintconnect.Driver, opts Options) {
 	t.Helper()
 	if err := run(t, newDriver, opts); err != nil {
@@ -95,6 +109,7 @@ func Run(t *testing.T, newDriver func() quintconnect.Driver, opts Options) {
 }
 
 func run(t *testing.T, newDriver func() quintconnect.Driver, opts Options) error {
+	t.Helper()
 	var corpus [][]byte
 	if opts.FixtureOnly {
 		if len(opts.Fixtures) == 0 {
@@ -134,7 +149,13 @@ func normalize(opts Options) (Options, error) {
 		return Options{}, fmt.Errorf("mbt: negative generation bound (max-samples=%d max-steps=%d traces=%d)", opts.MaxSamples, opts.MaxSteps, opts.Traces)
 	}
 	if opts.Seed == "" {
-		opts.Seed = defaultSeed
+		opts.Seed = os.Getenv("QUINT_SEED")
+	}
+	if opts.Seed == "" {
+		opts.Seed = strconv.FormatUint(rand.Uint64(), 10)
+	}
+	if opts.QuintVersion == "" {
+		opts.QuintVersion = defaultQuintVersion
 	}
 	if opts.MaxSamples == 0 {
 		opts.MaxSamples = defaultMaxSamples
@@ -149,19 +170,43 @@ func normalize(opts Options) (Options, error) {
 }
 
 func generate(t *testing.T, opts Options) ([][]byte, error) {
+	t.Helper()
+	t.Logf("mbt: Quint seed: %q", opts.Seed)
 	bin, err := exec.LookPath("quint")
 	if err != nil {
-		return nil, fmt.Errorf("mbt: quint %s not found: %w; %s", quintVersion, err, installHint)
+		return nil, fmt.Errorf("mbt: quint %s not found: %w; %s", opts.QuintVersion, err, installHint(opts.QuintVersion))
 	}
 	ctx := t.Context()
-	if err := requireVersion(ctx, bin); err != nil {
+	if err := requireVersion(ctx, bin, opts.QuintVersion); err != nil {
 		return nil, err
 	}
 	model, err := filepath.Abs(opts.Model)
 	if err != nil {
 		return nil, fmt.Errorf("mbt: model path: %w", err)
 	}
-	dir := t.TempDir()
+	var dir string
+	if opts.OutputDir == "" {
+		dir = t.TempDir()
+	} else {
+		dir, err = filepath.Abs(opts.OutputDir)
+		if err != nil {
+			return nil, fmt.Errorf("mbt: resolve output directory %q: %w", opts.OutputDir, err)
+		}
+	}
+	if strings.Contains(dir, traceSequenceMarker) {
+		return nil, fmt.Errorf("mbt: trace output directory %q contains reserved template marker %q", dir, traceSequenceMarker)
+	}
+	if opts.OutputDir != "" {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("mbt: create output directory %q: %w", dir, err)
+		}
+		batch, err := os.MkdirTemp(dir, "quint-mbt-")
+		if err != nil {
+			return nil, fmt.Errorf("mbt: create ITF batch in %q: %w", dir, err)
+		}
+		dir = batch
+		t.Logf("mbt: retained ITF directory: %q", dir)
+	}
 	args := quintArgs(model, filepath.Join(dir, traceBasename), opts)
 	// Dir stays unset. Quint inherits the test working directory, so imports
 	// resolved from that directory keep working. The model argument is absolute.
@@ -180,7 +225,7 @@ func generate(t *testing.T, opts Options) ([][]byte, error) {
 	return readFiles(paths, "trace")
 }
 
-func requireVersion(ctx context.Context, bin string) error {
+func requireVersion(ctx context.Context, bin, version string) error {
 	cmd := exec.CommandContext(ctx, bin, "--version")
 	out, err := cmd.Output()
 	if err != nil {
@@ -189,13 +234,17 @@ func requireVersion(ctx context.Context, bin string) error {
 		if errors.As(err, &exit) && len(exit.Stderr) > 0 {
 			detail = string(exit.Stderr)
 		}
-		return fmt.Errorf("mbt: quint --version: %w\n%s\nwant Quint %s; %s", err, strings.TrimSpace(detail), quintVersion, installHint)
+		return fmt.Errorf("mbt: quint --version: %w\n%s\nwant Quint %s; %s", err, strings.TrimSpace(detail), version, installHint(version))
 	}
 	got := strings.TrimSpace(string(out))
-	if got != quintVersion {
-		return fmt.Errorf("mbt: quint version %q, want %s; %s", got, quintVersion, installHint)
+	if got != version {
+		return fmt.Errorf("mbt: quint version %q, want %s; %s", got, version, installHint(version))
 	}
 	return nil
+}
+
+func installHint(version string) string {
+	return "npm install -g @informalsystems/quint@" + version
 }
 
 func quintArgs(model, outPattern string, opts Options) []string {
@@ -204,7 +253,7 @@ func quintArgs(model, outPattern string, opts Options) []string {
 		"--mbt",
 		"--backend", "rust",
 		"--n-threads", "1",
-		"--seed", opts.Seed,
+		"--seed=" + opts.Seed,
 		"--max-samples", strconv.Itoa(opts.MaxSamples),
 		"--max-steps", strconv.Itoa(opts.MaxSteps),
 		"--n-traces", strconv.Itoa(opts.Traces),

@@ -42,14 +42,20 @@ func TestCounter(t *testing.T) {
 }
 ```
 
-Install the pinned CLI and run the test:
+Install the default Quint version and run the test:
 
 ```sh
 npm install -g @informalsystems/quint@0.34.0
 go test -count=1 .
 ```
 
-By default, the helper runs `quint run --mbt` on the current model, writes traces to the test's temporary directory, and replays them along with any configured fixtures. It never updates fixtures. The defaults are seed `1`, at most 10 samples and 20 steps, and one output trace; override `Seed`, `MaxSamples`, `MaxSteps`, or `Traces` in `Options` if needed. Missing or wrong-version Quint, generation errors, and generation with no output fail the test rather than falling back to fixtures. Use `-count=1` in CI or whenever traces must be regenerated: otherwise Go can reuse a successful test result.
+The helper runs `quint run --mbt` on the current model with the Rust backend, one thread, at most 10 samples and 20 steps, and one output trace. Override the bounds with `MaxSamples`, `MaxSteps`, or `Traces`. To use a different Quint release, install it and set `Options.QuintVersion` to its exact version. Missing or wrong-version Quint, generation errors, and generation with no output fail the test rather than falling back to fixtures.
+
+The helper picks the seed in this order: a nonempty `Options.Seed`, a nonempty `QUINT_SEED`, then a fresh random seed. It logs the exact seed passed to Quint as a quoted Go string before running the CLI. Failed tests show it automatically; use `-v` to see it on success. On rerun, set `QUINT_SEED` to the decoded string (or set `Options.Seed` if the test specifies one). Reproducing the same traces also requires the same model, Quint version, backend, and generation settings.
+
+Generated ITF is deleted when the test finishes by default. Set `Options.OutputDir` (for example, `"artifacts/mbt"`) to keep it after both passing and failing replays. Choose a directory you control and do not include Quint's reserved `{seq}` marker in the path. The helper logs the path to a new batch directory under that directory and replays only that batch plus the explicitly configured `Fixtures`. It never updates saved fixtures. To replay a retained batch without regenerating it, pass its ITF files as `Fixtures` in fixture-only mode.
+
+Use `go test -count=1` whenever traces must be regenerated: otherwise Go can reuse a successful test result. Set a seed explicitly if you want reproducible sampling in CI.
 
 For offline use or to reproduce a saved trace, set `FixtureOnly: true` and provide `Fixtures`. This mode ignores the model and generation settings and does not need Quint on `PATH`. The [complete counter example](example/counter_test.go) selects this mode with `QUINT_MBT_FIXTURE_ONLY=1`; your tests can choose it directly in `Options`.
 
