@@ -2,7 +2,7 @@
 
 Check whether your Go implementation behaves as its [Quint](https://github.com/quint-co/quint) specification predicts. Replay calls your Go code with the inputs recorded by Quint and compares the state or side effects you read from that code with the model’s expected values after each step, including initialization.
 
-The Go 1.26 library uses only the standard library. Generate [ITF](https://apalache-mc.org/docs/adr/015adr-trace.html) traces with the Quint CLI; replay them with `go test`. Rust is not required.
+The Go 1.26 library uses only the standard library. The `mbt` test helper generates [ITF](https://apalache-mc.org/docs/adr/015adr-trace.html) traces with the Quint CLI and replays them from `go test`. Rust is not required.
 
 For example, the [Quint counter trace](conformance/traces/simulation_0.itf.json) records two additions of `2`: the expected counts are `0 → 2 → 4`. The [Go counter](conformance/driver.go) passes when it applies both additions correctly. If it adds one too many on the second addition, replay reports the first difference at step 2: Quint expects `4`; Go reports `5`. Omitting the required `count` is an error, not a pass.
 
@@ -18,49 +18,57 @@ go get github.com/senna-lang/quint-connect-go@latest
 
 ## Usage
 
-Generate an ITF trace from your specification with `quint run --mbt` and save it under `testdata/` in the Go package you want to test. Write a test driver with two methods:
+Write a test driver with two methods:
 
 - `Step(action, picks)` calls your Go implementation using the **recorded** inputs. For example, the [counter driver](example/counter_test.go) resets on `init` and adds the recorded `n` on `step`; it does not choose a new `n`.
 - `Observe()` reads the implementation's **actual** state or side effects. The counter returns its current value under `"count"`, the model variable the test checks.
 
-In `counter_test.go`, pass the trace and a fresh driver factory to `Replay`. Here `Counter` is the driver described above:
+In your Go test, pass the current `.qnt` model and a fresh driver factory to `mbt.Run`. `Counter` is the driver described above.
 
 ```go
+import (
+    "testing"
+
+    "github.com/senna-lang/quint-connect-go"
+    "github.com/senna-lang/quint-connect-go/mbt"
+)
+
 func TestCounter(t *testing.T) {
-    raw, err := os.ReadFile("testdata/counter.itf.json")
-    if err != nil {
-        t.Fatal(err)
-    }
-    err = quintconnect.Replay([][]byte{raw}, func() quintconnect.Driver {
-        return &Counter{}
-    }, quintconnect.Config{Observe: []string{"count"}})
-    if err != nil {
-        t.Fatal(err)
-    }
+    mbt.Run(t, func() quintconnect.Driver { return &Counter{} }, mbt.Options{
+        Model:    "testdata/counter.qnt",
+        Replay:   quintconnect.Config{Observe: []string{"count"}},
+        Fixtures: []string{"testdata/counter_0.itf.json"}, // optional regression trace
+    })
 }
 ```
 
-Import `os`, `testing`, and `quintconnect "github.com/senna-lang/quint-connect-go"`. Run `go test -v .` in that package. Replay checks `count` after init and after every operation. A `*MismatchError` identifies the first differing step (starting at zero); a missing required value is an error, not a pass.
+Install the default Quint version and run the test:
+
+```sh
+npm install -g @informalsystems/quint@0.34.0
+go test -count=1 .
+```
+
+The helper runs `quint run --mbt` on the current model with the Rust backend, one thread, at most 10 samples and 20 steps, and one output trace. Override the bounds with `MaxSamples`, `MaxSteps`, or `Traces`. To use a different Quint release, install it and set `Options.QuintVersion` to its exact version. Missing or wrong-version Quint, generation errors, and generation with no output fail the test rather than falling back to fixtures.
+
+The helper picks the seed in this order: a nonempty `Options.Seed`, a nonempty `QUINT_SEED`, then a fresh random seed. It logs the exact seed passed to Quint as a quoted Go string before running the CLI. Failed tests show it automatically; use `-v` to see it on success. On rerun, set `QUINT_SEED` to the decoded string (or set `Options.Seed` if the test specifies one). Reproducing the same traces also requires the same model, Quint version, backend, and generation settings.
+
+Generated ITF is deleted when the test finishes by default. Set `Options.OutputDir` (for example, `"artifacts/mbt"`) to keep it after both passing and failing replays. Choose a directory you control and do not include Quint's reserved `{seq}` marker in the path. The helper logs the path to a new batch directory under that directory and replays only that batch plus the explicitly configured `Fixtures`. It never updates saved fixtures. To replay a retained batch without regenerating it, pass its ITF files as `Fixtures` in fixture-only mode.
+
+Use `go test -count=1` whenever traces must be regenerated: otherwise Go can reuse a successful test result. Set a seed explicitly if you want reproducible sampling in CI.
+
+For offline use or to reproduce a saved trace, set `FixtureOnly: true` and provide `Fixtures`. This mode ignores the model and generation settings and does not need Quint on `PATH`. The [complete counter example](example/counter_test.go) selects this mode with `QUINT_MBT_FIXTURE_ONLY=1`; your tests can choose it directly in `Options`.
 
 ## Try the example
 
-To try the [counter model](conformance/counter.qnt) and [complete Go test](example/counter_test.go) without writing a driver or installing the Quint CLI, replay the included trace:
+From this repository's root:
 
 ```sh
-git clone --branch v0.1.2 https://github.com/senna-lang/quint-connect-go.git
-cd quint-connect-go
-(cd example && go test -run '^TestSimulationTrace$' -count=1 -v)
+(cd example && go test -count=1 -run '^TestSimulationTrace$' -v .)
+(cd example && QUINT_MBT_FIXTURE_ONLY=1 go test -count=1 -run '^TestSimulationTrace$' -v .)
 ```
 
-Expect `PASS`. To see a mismatch, change `c.n += n` to `c.n += n + 1` in `example/counter_test.go` and rerun. The first addition fails at step 1: the model expects `2`, but Go reports `3`.
-
-Optional: to generate a fresh trace after changing the model, run this from the cloned repository root with Node.js and npm installed:
-
-```sh
-npx --yes --package=@informalsystems/quint@0.34.0 quint run conformance/counter.qnt \
-  --mbt --seed 1 --max-samples 1 --n-traces 1 --max-steps 2 \
-  --init init --step step --out-itf 'conformance/traces/simulation_{seq}.itf.json'
-```
+Replay checks `count` after init and every operation. A `*MismatchError` identifies the first differing step (starting at zero); a missing required value is an error, not a pass. To see a mismatch, change `c.n += n` to `c.n += n + 1` in `example/counter_test.go` and rerun.
 
 ## Scope
 
@@ -78,7 +86,7 @@ In:
 
 Out:
 
-- Generating traces. Use the Quint CLI.
+- Generating traces inside `Replay`. Use the `mbt` helper to invoke the Quint CLI, or supply ITF bytes directly.
 - Reimplementing Quint, Apalache, or TLC.
 - A Rust toolchain for library users. The reference command below is optional and local.
 - A finite-trace pass as proof of global equivalence.
