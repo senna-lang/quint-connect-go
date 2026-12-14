@@ -4,6 +4,8 @@ Check whether your Go implementation behaves as its [Quint](https://github.com/q
 
 The Go 1.26 library uses only the standard library. The `mbt` test helper generates [ITF](https://apalache-mc.org/docs/adr/015adr-trace.html) traces with the Quint CLI and replays them from `go test`. Rust is not required.
 
+If you are a coding agent, run `go doc github.com/senna-lang/quint-connect-go` and `go doc github.com/senna-lang/quint-connect-go/mbt` before writing a driver or debugging a replay failure. The package documentation matches the version in `go.mod` and covers driver rules, model requirements, and how to read errors.
+
 For example, the [Quint counter trace](conformance/traces/simulation_0.itf.json) records two additions of `2`: the expected counts are `0 → 2 → 4`. The [Go counter](conformance/driver.go) passes when it applies both additions correctly. If it adds one too many on the second addition, replay reports the first difference at step 2: Quint expects `4`; Go reports `5`. Omitting the required `count` is an error, not a pass.
 
 The [reference check](#reference-comparison) runs the same counter fixtures through Go and the official [Rust runner](https://github.com/quint-co/quint-connect). Across nine configurations, both passed the healthy driver and identified the same first failing step for each deliberately broken driver. A pass covers only the recorded steps and the fields your adapter reads from the implementation; it is not proof of equivalence for all inputs.
