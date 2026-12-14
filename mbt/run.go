@@ -4,6 +4,9 @@
 // generated ITF plus any configured fixtures through quintconnect.Replay.
 // Generated traces can be retained for later replay. FixtureOnly replays
 // saved traces without requiring Quint.
+//
+// How to write the driver passed to Run, and how to read replay failures, is
+// documented on the parent package: go doc github.com/senna-lang/quint-connect-go.
 package mbt
 
 import (
