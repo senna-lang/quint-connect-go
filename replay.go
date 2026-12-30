@@ -25,8 +25,9 @@ var (
 	ErrUnsupportedType = errors.New("quintconnect: unsupported type")
 
 	// ErrAnonymousAction is returned when mbt::actionTaken is empty. Quint
-	// Connect refuses anonymous actions; so does this replayer.
-	ErrAnonymousAction = errors.New("quintconnect: anonymous action")
+	// Connect refuses anonymous actions; so does this replayer. Name every
+	// action in the model's step.
+	ErrAnonymousAction = errors.New("quintconnect: anonymous action; name every action in the model's step (no bare all { ... } inside any { ... })")
 )
 
 // Config selects the observation fields and where the trace records the action.
@@ -74,7 +75,9 @@ type MismatchError struct {
 }
 
 func (e *MismatchError) Error() string {
-	return fmt.Sprintf("first mismatch at step %d (trace %d, field %s): specification %s, implementation %s", e.Step, e.Trace, e.Field, e.Spec, e.Impl)
+	return fmt.Sprintf("first mismatch at step %d (trace %d, field %s): specification %s, implementation %s"+
+		"; check what the driver's Step did for the action recorded at this step, and that Observe reads the implementation's state rather than a copy of the model (go doc github.com/senna-lang/quint-connect-go)",
+		e.Step, e.Trace, e.Field, e.Spec, e.Impl)
 }
 
 // MissingObservationError is a required observation absent from one side.
@@ -86,7 +89,11 @@ type MissingObservationError struct {
 }
 
 func (e *MissingObservationError) Error() string {
-	return fmt.Sprintf("missing observation %q on the %s side at trace %d step %d", e.Field, e.Side, e.Trace, e.Step)
+	hint := "Observe must return every name in Config.Observe"
+	if e.Side == "trace" {
+		hint = "names in Config.Observe and Config.StatePath must be Quint state variables recorded in the trace"
+	}
+	return fmt.Sprintf("missing observation %q on the %s side at trace %d step %d; %s", e.Field, e.Side, e.Trace, e.Step, hint)
 }
 
 func (e *MissingObservationError) Unwrap() error { return ErrMissingObservation }
